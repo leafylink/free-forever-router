@@ -52,6 +52,13 @@ Cost guard:
 - `max_tokens` is capped at 32,768 for every model (16,384 when the client sends none).
 - Each key may make 60 model requests a minute, and each caller IP 120 (Workers Rate Limiting, per
   Cloudflare location, so it is approximate). Over either: 429 with `Retry-After`.
+- Dollar caps on Workers AI spend: **$2.00 per UTC hour** and **$10.00 per UTC day** by default
+  (`JELL0_HOURLY_USD`, `JELL0_DAILY_USD` in wrangler.toml). Before each `env.AI.run`, jell0 prices the
+  call from the catalog (estimated prompt tokens plus the output budget), reserves that amount in
+  jell0's D1, and refuses with 429 `budget_exceeded` and `Retry-After` when the hour or the day is
+  used up. After the model answers, the reservation is replaced with the actual token usage. Each
+  row records the key id (`universal` for the shared key), the model, tokens and USD. `GET /usage`
+  (admin token) returns this hour's and today's spend by key and model.
 - GLM-5.3 reasons at "max" and Qwen at "xhigh" unless the client sends an effort; reasoning tokens are
   billed as output. The general lane starts with Qwen for its 300 rpm limit, and pays for that default.
 - On `/v1/messages`, Claude Code's effort (`output_config.effort`, from `/effort`) is used as the reasoning
@@ -109,7 +116,8 @@ bigger than its context, or when it is retired.
     invalid data, 3003 incomplete request and similar). No other model is tried, so a bad request costs
     one call. It carries `x-should-retry: false`.
   - 429 `rate_limit_exceeded` when every model in the chain was busy or rate limited, or when the key or
-    caller is over jell0's own rate limit.
+    caller is over jell0's own rate limit. 429 `budget_exceeded` when the UTC hour or day dollar cap is
+    used up (`Retry-After` is seconds until that bucket resets).
   - 502 `unreadable_reply` when a model answered in a shape jell0 cannot read. jell0 does not retry it on
     another model, and the reply carries `x-should-retry: false`, which the Anthropic and OpenAI SDKs and
     Claude Code obey. A client that retries any 5xx regardless (OpenCode's AI SDK does) runs, and pays
@@ -174,6 +182,7 @@ secret jell0 reads.
 | POST `/api/jell0/keys` `{"label":"..."}` | admin: make a KV key; the key is shown once |
 | DELETE `/api/jell0/keys?id=...` | admin: delete a KV key |
 | GET `/api/jell0/session` | admin: check the admin token; when admin is off, says why (never the token) |
+| GET `/usage` | admin: this UTC hour's and today's Workers AI spend by key and model |
 
 Everything else is 404, including the old console and the old provider, discover, connect and login
 endpoints.
@@ -267,7 +276,9 @@ Then, inside Claude Code, add Ponytail:
 ## Deploy
 
 Only through `.github/workflows/jell0-deploy.yml`, run by hand from the Actions tab, and only on the
-owner's word. Its deploy job runs only when it is dispatched from `main` (from any other branch it is
+owner's word. Before that deploy, apply the usage migration on jell0's D1 (from `jell0/`):
+`npx wrangler d1 migrations apply jell0 --remote`. The Worker also creates the usage tables on first
+use if they are missing. Its deploy job runs only when it is dispatched from `main` (from any other branch it is
 skipped), so a stale branch cannot roll jell0 back. It runs the tests, deploys with `wrangler@4` using the repo secrets `CLOUDFLARE_API_TOKEN`
 and `CLOUDFLARE_ACCOUNT_ID`, then smoke tests the live host without a key (health, model list, 401 on
 the model and admin routes, 404 on the removed endpoints). If the repo secret `JELL0_SMOKE_KEY` (a KV
@@ -277,10 +288,15 @@ printed. The job fails if any check fails.
 Never deploy jell0-router from the box or by hand: that would overwrite this code.
 
 Bindings (wrangler.toml): `AI` (Workers AI), `JELL0_CONFIG` (KV: one `key:<sha256>` entry per key, and
-the old `api_keys` list), `MGR_DB` (the LeafyLink D1; jell0 only reads it, but the binding itself can
-write), `JELL0_IP_LIMIT` and `JELL0_KEY_LIMIT` (Workers Rate Limiting, 120 and 60 requests a minute; they
-need wrangler 4.36 or newer, which `wrangler@4` gets). Secret: `JELL0_ADMIN_TOKEN` (optional; admin is
-off without a v2 one).
+the old `api_keys` list), `JELL0_DB` (jell0's own D1: keys, usage rows, hour/day spend), `JELL0_IP_LIMIT`
+and `JELL0_KEY_LIMIT` (Workers Rate Limiting, 120 and 60 requests a minute; they need wrangler 4.36 or
+newer, which `wrangler@4` gets). Vars: `JELL0_HOURLY_USD` (default 2.00), `JELL0_DAILY_USD` (default
+10.00), `JELL0_MIRROR_COST_LEDGER` (default 0). Secret: `JELL0_ADMIN_TOKEN` (optional; admin is
+off without a v2 one). Workers Logs are on (`[observability]`).
+
+Optional, off by default: mirror each usage row into the main leafylink D1 `cost_ledger` table. The
+second D1 binding is commented out in wrangler.toml. Do not uncomment it or fill in a database id
+unless the owner asks. Then set `JELL0_MIRROR_COST_LEDGER` to `1`.
 
 ### Before the first deploy (owner steps, in order)
 

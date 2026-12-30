@@ -22,6 +22,7 @@ const MANAGER_KEY = /^llk_[0-9A-Za-z]{32,128}$/
 const KEY_ONLY_PERMS = ['ai_models']
 const KV_KEY_PREFIX = 'key:'
 const OLD_LIST = 'api_keys' // the old jell0's list: listed and deletable, never accepted
+const kvEntryCache = new Map() // sha256 of key -> parsed KV entry, filled by kvKeyOk
 
 export async function sha256hex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)))
@@ -131,9 +132,29 @@ export async function deleteKvKey(env, id) {
 export async function kvKeyOk(env, key) {
   if (!key) return false
   try {
-    return (await env.JELL0_CONFIG.get(KV_KEY_PREFIX + await sha256hex(key))) !== null
+    const hash = await sha256hex(key)
+    const raw = await env.JELL0_CONFIG.get(KV_KEY_PREFIX + hash)
+    if (raw === null) { kvEntryCache.delete(hash); return false }
+    let entry = { id: '' }
+    try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === 'object') entry = parsed } catch {}
+    kvEntryCache.set(hash, entry)
+    return true
   } catch {
     return false
+  }
+}
+
+async function kvKeyEntry(env, key) {
+  if (!key) return null
+  const hash = await sha256hex(key)
+  if (kvEntryCache.has(hash)) return kvEntryCache.get(hash)
+  try {
+    const raw = await env.JELL0_CONFIG.get(KV_KEY_PREFIX + hash)
+    if (!raw) return null
+    const entry = JSON.parse(raw)
+    return entry && typeof entry === 'object' ? entry : { id: '' }
+  } catch {
+    return null
   }
 }
 
@@ -144,6 +165,7 @@ const managerCache = new Map() // sha256 of key -> { ok, at }
 export function clearKeyCache() {
   managerCache.clear()
   d1Cache.clear()
+  kvEntryCache.clear()
 }
 
 // A Manager API key works when its SHA-256 is in mgr_api_key, it is not
@@ -233,6 +255,20 @@ export async function keyKind(env, request) {
 
 export async function modelKeyOk(env, request) {
   return (await keyKind(env, request)) !== null
+}
+
+// Attribution id for usage rows: "universal" for the shared KV key, the KV
+// entry id, the first 12 hex of a D1 key hash (the key page id), or
+// "manager:" plus 12 hex of a Manager key hash. Never the key itself.
+export async function keyIdentity(env, request) {
+  const key = keyFromRequest(request)
+  if (!key) return null
+  const hash = await sha256hex(key)
+  const kv = await kvKeyEntry(env, key)
+  if (kv) return kv.id === 'universal' ? 'universal' : (kv.id || hash.slice(0, 12))
+  if (await d1KeyOk(env, key)) return hash.slice(0, 12)
+  if (await managerKeyOk(env, key)) return 'manager:' + hash.slice(0, 12)
+  return null
 }
 
 // ---------------------------------------------------------------- rate limits

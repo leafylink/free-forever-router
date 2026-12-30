@@ -11,6 +11,7 @@
 //                 streaming data: {"type":"response.output_text.delta", ...}
 
 import { MODELS_BY_ID, MAX_OUTPUT, DEFAULT_OUTPUT } from './catalog.js'
+import { reserveCall, reconcileCall, releaseCall, BudgetError, UsageError, budgetMessage } from './usage.js'
 
 export const MAX_TOKENS_CAP = MAX_OUTPUT
 export const DEFAULT_MAX_TOKENS = DEFAULT_OUTPUT
@@ -19,7 +20,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
   'Access-Control-Allow-Headers': '*',
-  'Access-Control-Expose-Headers': 'X-Jell0-Routed, X-Jell0-Lane',
+  'Access-Control-Expose-Headers': 'X-Jell0-Routed, X-Jell0-Lane, Retry-After',
   'Cache-Control': 'no-store',
 }
 
@@ -344,11 +345,13 @@ export function sseNormalizer(modelId, { single = false } = {}) {
   function end() {
     if (done || st.error) return
     if (!finished) {
-      emit(chunk([{ index: 0, delta: {}, finish_reason: endReason || (sawTools ? 'tool_calls' : 'stop') }], usage ? { usage: normUsage(usage) } : {}))
+      if (usage) st.usage = normUsage(usage)
+      emit(chunk([{ index: 0, delta: {}, finish_reason: endReason || (sawTools ? 'tool_calls' : 'stop') }], usage ? { usage: st.usage } : {}))
       finished = true
       usage = null
     } else if (usage) {
-      emit(chunk([], { usage: normUsage(usage) })) // usage that came after finish_reason
+      st.usage = normUsage(usage)
+      emit(chunk([], { usage: st.usage })) // usage that came after finish_reason
       usage = null
     }
     out.push('data: [DONE]\n\n')
@@ -375,7 +378,7 @@ export function sseNormalizer(modelId, { single = false } = {}) {
       emit(chunk([{ index: 0, delta: { tool_calls: [{ index: i, function: { arguments: j.delta } }] }, finish_reason: null }]))
     } else if (t === 'response.completed' || t === 'response.incomplete') {
       const r = j.response || {}
-      if (r.usage) usage = r.usage
+      if (r.usage) { usage = r.usage; st.usage = normUsage(r.usage) }
       if (r.status === 'incomplete' && r.incomplete_details && r.incomplete_details.reason === 'max_output_tokens') endReason = 'length'
     } else if (t === 'response.failed') {
       fail(errorText((j.response && j.response.error) || 'response failed'))
@@ -424,8 +427,11 @@ export function sseNormalizer(modelId, { single = false } = {}) {
         choices.push(choice)
       }
       started = true
-      if (j.usage) usage = null
-      emit(chunk(choices, j.usage ? { usage: normUsage(j.usage) } : {}))
+      if (j.usage) {
+        usage = null
+        st.usage = normUsage(j.usage)
+      }
+      emit(chunk(choices, j.usage ? { usage: st.usage } : {}))
       return
     }
     if (typeof j.type === 'string' && j.type.startsWith('response.')) return responsesEvent(j)
@@ -445,7 +451,8 @@ export function sseNormalizer(modelId, { single = false } = {}) {
     }
     if (j.usage) {
       // usage alone (no choices key): send it now if the finish chunk already went out
-      if (finished) emit(chunk([], { usage: normUsage(j.usage) }))
+      st.usage = normUsage(j.usage)
+      if (finished) emit(chunk([], { usage: st.usage }))
       else usage = j.usage
     }
   }
@@ -491,11 +498,18 @@ function textStream(text) {
 // Workers AI streaming reply -> normalized OpenAI SSE stream, passed through
 // chunk by chunk. The first chunk is read before answering so an error that
 // arrives first can still fall back to the next model.
-async function streamReply(out, modelId, opts) {
+async function streamReply(out, modelId, opts, usageBox) {
   let src = null
   if (out && typeof out.getReader === 'function') src = out
   else if (out && out.body && typeof out.body.getReader === 'function') src = out.body
-  if (!src) return textStream(jsonToSSE(normalizeJSON(out, modelId, opts)))
+  if (!src) {
+    const json = normalizeJSON(out, modelId, opts)
+    if (usageBox) {
+      usageBox.usage = json.usage
+      if (typeof usageBox.done === 'function') await usageBox.done()
+    }
+    return textStream(jsonToSSE(json))
+  }
 
   const reader = src.getReader()
   const dec = new TextDecoder()
@@ -512,6 +526,12 @@ async function streamReply(out, modelId, opts) {
     reader.cancel().catch(() => {})
     throw new Error(norm.state.error)
   }
+  const noteUsage = () => { if (usageBox && norm.state.usage) usageBox.usage = norm.state.usage }
+  const finishUsage = async () => {
+    noteUsage()
+    if (usageBox && typeof usageBox.done === 'function') await usageBox.done()
+  }
+  if (upstreamDone) await finishUsage()
   return new ReadableStream({
     start(c) {
       if (first) c.enqueue(enc.encode(first))
@@ -530,6 +550,7 @@ async function streamReply(out, modelId, opts) {
         }
         if (text) c.enqueue(enc.encode(text))
         if (doneNow || norm.state.error) {
+          await finishUsage()
           c.close()
           if (!doneNow) reader.cancel().catch(() => {})
           return
@@ -537,7 +558,10 @@ async function streamReply(out, modelId, opts) {
         if (text) return
       }
     },
-    cancel(reason) { return reader.cancel(reason) },
+    async cancel(reason) {
+      await finishUsage()
+      return reader.cancel(reason)
+    },
   })
 }
 
@@ -563,7 +587,7 @@ const NO_RETRY = { 'x-should-retry': 'false' }
 // When every model said the prompt is too long, the overflow models with a
 // bigger context window are tried, then the answer is 400 "prompt is too long".
 // Stops at once on an invalid request (400) or a reply it cannot read (502).
-export async function runChain(env, chatBody, { stream = false, chain = [], lane = '', overflow = [] } = {}) {
+export async function runChain(env, chatBody, { stream = false, chain = [], lane = '', overflow = [], keyId = 'unknown' } = {}) {
   const errors = []
   const kinds = []
   const opts = { single: chatBody.parallel_tool_calls === false }
@@ -573,16 +597,46 @@ export async function runChain(env, chatBody, { stream = false, chain = [], lane
   for (let i = 0; i < list.length; i++) {
     const model = list[i]
     const headers = { ...CORS, 'X-Jell0-Routed': 'workersai/' + model.id + (i > 0 ? ' (fallback)' : ''), 'X-Jell0-Lane': lane }
+    let hold = null
     try {
       const input = buildInput(model, chatBody, stream)
+      try {
+        hold = await reserveCall(env, { keyId, model, chatBody })
+      } catch (budgetErr) {
+        if (budgetErr instanceof BudgetError) {
+          return errorReply(429, budgetMessage(budgetErr), 'rate_limit_exceeded', 'budget_exceeded', {
+            ...headers, 'Retry-After': String(budgetErr.retry), ...NO_RETRY,
+          })
+        }
+        if (budgetErr instanceof UsageError) {
+          return errorReply(503, budgetErr.message, 'server_error', 'usage_unavailable', { ...headers, ...NO_RETRY })
+        }
+        throw budgetErr
+      }
       const out = i < list.length - 1 ? await env.AI.run(model.id, input, { rejectIfBusy: true }) : await env.AI.run(model.id, input)
       if (stream) {
-        const body = await streamReply(out, model.id, opts)
+        const usageBox = {
+          usage: null,
+          done: async () => {
+            if (!hold) return
+            const held = hold
+            hold = null
+            await reconcileCall(env, held, usageBox.usage)
+          },
+        }
+        const body = await streamReply(out, model.id, opts, usageBox)
         return new Response(body, { headers: { ...headers, 'Content-Type': 'text/event-stream; charset=utf-8' } })
       }
       const json = normalizeJSON(out, model.id, opts)
+      await reconcileCall(env, hold, json.usage)
+      hold = null
       return new Response(JSON.stringify(json), { headers: { ...headers, 'Content-Type': 'application/json' } })
     } catch (e) {
+      if (hold) {
+        if (e instanceof ShapeError) await reconcileCall(env, hold, null)
+        else await releaseCall(env, hold)
+        hold = null
+      }
       if (e instanceof ShapeError) {
         return errorReply(502, 'jell0: ' + model.id + ' answered in a shape jell0 cannot read. jell0 does not retry it on another model.',
           'server_error', 'unreadable_reply', { ...headers, ...NO_RETRY })
