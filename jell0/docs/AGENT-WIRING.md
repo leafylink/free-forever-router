@@ -76,6 +76,8 @@ The response header `X-Jell0-Routed` shows the model that answered (always `work
 
 - Prompt up to about 200,000 tokens (more only on `jell0-long`); answer up to 32,768 tokens.
 - 60 requests a minute per key, 120 per IP. Over that: 429, wait and retry.
+- Dollar caps: $2.00 per UTC hour and $10.00 per UTC day (Workers AI spend). Over either: 429
+  `budget_exceeded` with `Retry-After`. Admin can read spend with `GET /usage`.
 - GLM-5.3 and DeepSeek allow 20 a minute account-wide; when busy, jell0 moves to the next model.
 
 ## 6. Examples
@@ -122,7 +124,7 @@ Any OpenAI SDK: base URL `https://jell0-router.jonathan-d7a.workers.dev/v1`, api
 |---|---|
 | 401 | No key, old shared key, or a key not registered (or revoked) in jell0_keys |
 | 400 | Bad request or prompt too long (not retried) |
-| 429 | Rate limit; wait and retry |
+| 429 | Rate limit or dollar budget; wait for `Retry-After` and retry |
 | 503 | No Cloudflare model could answer right now |
 
 ## Rules for agents

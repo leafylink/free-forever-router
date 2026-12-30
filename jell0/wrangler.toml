@@ -15,6 +15,15 @@ compatibility_date = "2025-06-01"
 workers_dev = true
 keep_vars = true
 
+# Workers Logs. The live jell0-router currently has logs and traces off.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
 # KV: one "key:<sha256>" entry per key (managed through /api/jell0/keys), and the old
 # "api_keys" list, kept only so its entries can be deleted.
 [[kv_namespaces]]
@@ -26,11 +35,31 @@ id = "5ca5fe6524674fd68d001c0c583de130"
 binding = "AI"
 
 # jell0's own D1: jell0_keys holds the SHA-256 of self-serve keys (docs/AGENT-WIRING.md).
+# jell0_usage and jell0_spend hold per-call Workers AI usage and the hour/day dollar totals.
 # jell0 is not tied to the LeafyLink Manager. jell0 only reads it; the binding itself can write.
 [[d1_databases]]
 binding = "JELL0_DB"
 database_name = "jell0"
 database_id = "3926a761-94e6-4a41-a981-198c8427f01a"
+migrations_dir = "migrations"
+
+# Optional mirror of each reconciled usage row into the main leafylink D1
+# cost_ledger table. Off by default (JELL0_MIRROR_COST_LEDGER = "0").
+# To turn it on, on the owner's word:
+#   1. Uncomment the binding below.
+#   2. Set database_id to the leafylink D1 id from the Cloudflare dashboard
+#      (do not guess it, and do not commit a guessed id).
+#   3. Set JELL0_MIRROR_COST_LEDGER = "1" under [vars].
+#   4. Deploy only through the jell0-deploy workflow, on the owner's word.
+# [[d1_databases]]
+# binding = "COST_LEDGER"
+# database_name = "leafylink"
+# database_id = "REPLACE_WITH_LEAFYLINK_D1_ID"
+
+[vars]
+JELL0_HOURLY_USD = "2.00"
+JELL0_DAILY_USD = "10.00"
+JELL0_MIRROR_COST_LEDGER = "0"
 
 # Rate limits (Workers Rate Limiting, per Cloudflare location, approximate). JELL0_IP_LIMIT runs
 # first on every model route, before any KV or D1 lookup, keyed by the caller's IP. JELL0_KEY_LIMIT

@@ -113,7 +113,7 @@ function makeEnv({ ai, mgrRows, adminToken = ADMIN, strict = true } = {}) {
     },
   }
   if (adminToken !== undefined) base.JELL0_ADMIN_TOKEN = adminToken
-  const allowed = new Set(['AI', 'JELL0_CONFIG', 'MGR_DB', 'JELL0_DB', 'JELL0_ADMIN_TOKEN', 'JELL0_IP_LIMIT', 'JELL0_KEY_LIMIT'])
+  const allowed = new Set(['AI', 'JELL0_CONFIG', 'MGR_DB', 'JELL0_DB', 'JELL0_ADMIN_TOKEN', 'JELL0_IP_LIMIT', 'JELL0_KEY_LIMIT', 'JELL0_HOURLY_USD', 'JELL0_DAILY_USD', 'JELL0_MIRROR_COST_LEDGER', 'COST_LEDGER'])
   const env = strict
     ? new Proxy(base, {
         get(t, k) {
@@ -763,6 +763,7 @@ test('env: jell0 reads only AI, JELL0_CONFIG, MGR_DB, the two rate limiters and 
     req('/api/jell0/keys', { headers: bearer(ADMIN) }),
     req('/api/jell0/keys', { method: 'POST', body: { label: 'x' }, headers: bearer(ADMIN) }),
     req('/api/jell0/session', { headers: bearer(ADMIN) }),
+    req('/usage', { headers: bearer(ADMIN) }),
   ]
   for (const r of calls) {
     const res = await worker.fetch(r, env)
@@ -770,10 +771,10 @@ test('env: jell0 reads only AI, JELL0_CONFIG, MGR_DB, the two rate limiters and 
     await res.arrayBuffer()
   }
   // and statically: no env.X in the source other than these bindings
-  for (const f of ['index.js', 'catalog.js', 'workersai.js', 'keys.js']) {
+  for (const f of ['index.js', 'catalog.js', 'workersai.js', 'keys.js', 'usage.js']) {
     const src = readFileSync(join(JELL0, 'src', f), 'utf8')
     for (const m of src.matchAll(/env\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
-      assert.ok(['AI', 'JELL0_CONFIG', 'MGR_DB', 'JELL0_DB', 'JELL0_ADMIN_TOKEN', 'JELL0_IP_LIMIT', 'JELL0_KEY_LIMIT'].includes(m[1]), f + ' reads env.' + m[1])
+      assert.ok(['AI', 'JELL0_CONFIG', 'MGR_DB', 'JELL0_DB', 'JELL0_ADMIN_TOKEN', 'JELL0_IP_LIMIT', 'JELL0_KEY_LIMIT', 'JELL0_HOURLY_USD', 'JELL0_DAILY_USD', 'JELL0_MIRROR_COST_LEDGER', 'COST_LEDGER'].includes(m[1]), f + ' reads env.' + m[1])
     }
     assert.ok(!/env\[/.test(src), f + ' reads env by computed key')
     assert.ok(!/\bfetch\(/.test(src.replace(/async fetch\(request, env\)/, '')), f + ' calls fetch (no outside provider allowed)')
@@ -850,4 +851,7 @@ test('files: no em or en dashes; wrangler.toml has no routes and keeps workers.d
   assert.match(toml, /binding = "AI"/)
   assert.match(toml, /binding = "JELL0_CONFIG"/)
   assert.match(toml, /binding = "JELL0_DB"/)
+  assert.match(toml, /\[observability\]/)
+  assert.match(toml, /JELL0_HOURLY_USD/)
+  assert.match(toml, /JELL0_DAILY_USD/)
 })

@@ -12,6 +12,7 @@
 //   POST /v1/messages, /messages                   Anthropic Messages (Claude Code)
 //   POST /v1/messages/count_tokens                 Anthropic token estimate
 //   GET/POST/DELETE /api/jell0/keys, GET /api/jell0/session   admin (JELL0_ADMIN_TOKEN)
+//   GET  /usage                    admin: this UTC hour's and today's spend by key and model
 // Everything else is 404.
 //
 // Deploy only through the jell0-deploy GitHub workflow, on the owner's word.
@@ -20,13 +21,14 @@ import { anthropicToOpenAI, openAIToAnthropic, openAISSEToAnthropicSSE, countTok
 import { planRoute, modelList, biggestContext } from './catalog.js'
 import { runChain } from './workersai.js'
 import { keyPage } from './keypage.js'
-import { adminOk, adminOff, keyKind, keyFromRequest, addKvKey, listKvKeys, loadOldKeys, deleteKvKey, overLimit, sha256hex, keyLanes } from './keys.js'
+import { adminOk, adminOff, keyKind, keyFromRequest, addKvKey, listKvKeys, loadOldKeys, deleteKvKey, overLimit, sha256hex, keyLanes, keyIdentity } from './keys.js'
+import { usageReport } from './usage.js'
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
   'Access-Control-Allow-Headers': '*',
-  'Access-Control-Expose-Headers': 'X-Jell0-Routed, X-Jell0-Lane',
+  'Access-Control-Expose-Headers': 'X-Jell0-Routed, X-Jell0-Lane, Retry-After',
   'Cache-Control': 'no-store',
 }
 
@@ -38,6 +40,7 @@ const ABOUT = {
   models: 'GET /v1/models',
   select: 'GET /select?prompt=...&pref=...',
   health: 'GET /health',
+  usage: 'GET /usage (admin)',
   auth: 'Authorization: Bearer <key> or x-api-key: <key>',
 }
 
@@ -127,7 +130,8 @@ async function chat(request, env) {
   if (!plan.chain.length) return openaiError(400, noModelMessage(plan), 'invalid_request_error', 'no_model_fits')
   const laneNo = await laneRefused(env, request, plan)
   if (laneNo) return openaiError(403, laneNo, 'permission_error', 'lane_not_allowed')
-  return runChain(env, body, { stream: body.stream === true, chain: plan.chain, lane: plan.lane, overflow: plan.overflow })
+  const keyId = await keyIdentity(env, request) || 'unknown'
+  return runChain(env, body, { stream: body.stream === true, chain: plan.chain, lane: plan.lane, overflow: plan.overflow, keyId })
 }
 
 // ---------------------------------------------------------------- Anthropic
@@ -154,8 +158,13 @@ async function messages(request, env) {
   if (!plan.chain.length) return anthropicError(400, 'invalid_request_error', noModelMessage(plan))
   const laneNo = await laneRefused(env, request, plan)
   if (laneNo) return anthropicError(403, 'permission_error', laneNo)
-  const res = await runChain(env, t.openai, { stream: t.stream, chain: plan.chain, lane: plan.lane, overflow: plan.overflow })
-  const extra = { 'X-Jell0-Routed': res.headers.get('X-Jell0-Routed'), 'X-Jell0-Lane': plan.lane }
+  const keyId = await keyIdentity(env, request) || 'unknown'
+  const res = await runChain(env, t.openai, { stream: t.stream, chain: plan.chain, lane: plan.lane, overflow: plan.overflow, keyId })
+  const extra = {
+    'X-Jell0-Routed': res.headers.get('X-Jell0-Routed'),
+    'X-Jell0-Lane': plan.lane,
+    'Retry-After': res.headers.get('Retry-After'),
+  }
   if (!res.ok) {
     let msg = 'jell0: no Cloudflare model could answer.'
     try { msg = (await res.json()).error.message || msg } catch {}
@@ -246,6 +255,15 @@ async function route(request, env) {
   }
   if (p === '/api/jell0/keys' && ['GET', 'POST', 'DELETE'].includes(method)) return admin(request, env, () => keysApi(request, env, url))
   if (p === '/api/jell0/session' && method === 'GET') return admin(request, env, () => json({ ok: true, authed: true, via: 'admin token' }), { why: true })
+  if (p === '/usage' && method === 'GET') {
+    return admin(request, env, async () => {
+      try {
+        return json(await usageReport(env))
+      } catch (e) {
+        return json({ ok: false, error: e && e.message ? e.message : 'usage unavailable' }, 503)
+      }
+    })
+  }
   return openaiError(404, 'Not found.', 'invalid_request_error', 'not_found')
 }
 

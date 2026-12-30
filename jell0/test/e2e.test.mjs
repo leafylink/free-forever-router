@@ -6,6 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 
 import worker from '../src/index.js'
 import { clearKeyCache } from '../src/keys.js'
@@ -24,6 +25,17 @@ const MGR_NO_PERM = 'llk_' + h('e2e manager key no ai_models')
 const enc = new TextEncoder()
 
 // ---------------------------------------------------------------- fakes
+
+function usageDb() {
+  const db = new DatabaseSync(':memory:')
+  const stmt = (sql, args = []) => ({
+    bind: (...a) => stmt(sql, a),
+    first: async () => db.prepare(sql).get(...args) ?? null,
+    all: async () => ({ results: db.prepare(sql).all(...args) }),
+    run: async () => { const r = db.prepare(sql).run(...args); return { meta: { changes: Number(r.changes) } } },
+  })
+  return { raw: db, prepare: sql => stmt(sql) }
+}
 
 // ai(id, input, n) decides each Workers AI reply; it may throw.
 function makeEnv(ai) {
@@ -54,7 +66,10 @@ function makeEnv(ai) {
     // Workers Rate Limiting bindings that never refuse here
     JELL0_IP_LIMIT: { async limit() { return { success: true } } },
     JELL0_KEY_LIMIT: { async limit() { return { success: true } } },
-    JELL0_DB: { prepare() { return { bind() { return { async first() { return null } } } } } },
+    JELL0_DB: usageDb(),
+    JELL0_HOURLY_USD: '2.00',
+    JELL0_DAILY_USD: '10.00',
+    JELL0_MIRROR_COST_LEDGER: '0',
     MGR_DB: {
       prepare(sql) {
         sqls.push(sql)
